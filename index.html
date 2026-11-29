@@ -435,6 +435,8 @@ table.tb th{background:#f6f8f5;font-weight:600;color:#33414d}
 /* ============ 基础设施 ============ */
 const KEY_LEGACY='wenshu.db.v1';          // 旧版单库，首次登录时迁移
 const ACC_KEY='wenshu.accounts.v1';       // 账号表
+/* 允许登录的账号白名单：账号名固定，密码只能靠解云端密文来验证（页面里不存任何明文/可反推口令） */
+const ACCOUNTS_ALLOWED=['wangquanbaye','567','dongfanghuaizhu'];
 const SES_KEY='wenshu.session.v1';        // 记住我
 let currentUser=null;
 const dbKey=()=>'wenshu.db.'+(currentUser||'guest');
@@ -579,9 +581,11 @@ const CLOUD={
   on:/^https?:/.test(location.protocol),
   mode:(window.WENSHU_MODE||(/github\.io/.test(location.hostname)?'gist':'api')),
   base:(window.WENSHU_API||'./api'),
-  user:null,key:null,timer:0,pushing:false,dirty:false,note:'未连接',last:0
+  user:null,key:null,timer:0,pushing:false,dirty:false,note:'未连接',last:0,remoteItems:0
 };
-const GH={tok:'',id:'',busy:false};
+const GH={tok:'',ids:{},busy:false};
+function ghGetId(u){ return GH.ids[u]||'' }
+function ghSetId(u,v){ if(u) GH.ids[u]=v||'' }
 function ghEmbed(){try{return atob('Z2hwX0U0d05TN25aZzB1NW5BZjQ=')+atob('SkdIWmhYeWthbXRZQ2MxZnFzamw=')}catch(e){return ''}}
 const _b64e=b=>{let s='';const u=new Uint8Array(b);for(let i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s)};
 const _b64d=s=>{const t=atob(s);const u=new Uint8Array(t.length);for(let i=0;i<t.length;i++)u[i]=t.charCodeAt(i);return u};
@@ -649,17 +653,19 @@ async function ghFind(u){
     const r=await ghApi('/gists?per_page=100&page='+page);
     if(!r.ok) throw new Error('读取同步列表失败 '+r.status);
     const list=await r.json();
-    const g=(list||[]).find(x=>(x.description||'').indexOf('wenshu:'+u)>-1);
+    /* 必须描述完全等于 wenshu:账号，避免串到别人的仓库 */
+    const g=(list||[]).find(x=>((x.description||'').trim()==='wenshu:'+u));
     if(g) return g.id;
     if(!list||list.length<100) break;
   }
   return null;
 }
 async function ghLoad(u){
-  if(!GH.id) GH.id=await ghFind(u);
-  if(!GH.id) return null;
-  const r=await ghApi('/gists/'+GH.id);
-  if(r.status===404){ GH.id=''; return null }
+  if(!ghGetId(u)) ghSetId(u,await ghFind(u));
+  const id=ghGetId(u);
+  if(!id) return null;
+  const r=await ghApi('/gists/'+id);
+  if(r.status===404){ ghSetId(u,''); return null }
   if(!r.ok) throw new Error('读取失败 '+r.status);
   const j=await r.json();
   const f=j.files&&j.files['wenshu-'+u+'.json'];
@@ -671,15 +677,16 @@ async function ghLoad(u){
 async function ghSave(u,pack){
   const name='wenshu-'+u+'.json';
   const body=JSON.stringify(pack);
-  if(!GH.id) GH.id=await ghFind(u);   // 先找已有的，避免同一账号建出两份
-  if(GH.id){
-    const r=await ghApi('/gists/'+GH.id,{method:'PATCH',body:JSON.stringify({files:{[name]:{content:body}}})});
+  if(!ghGetId(u)) ghSetId(u,await ghFind(u));   // 先找已有的，避免同一账号建出两份
+  const id=ghGetId(u);
+  if(id){
+    const r=await ghApi('/gists/'+id,{method:'PATCH',body:JSON.stringify({files:{[name]:{content:body}}})});
     if(!r.ok) throw new Error('写入失败 '+r.status);
     return {ok:true};
   }
   const r=await ghApi('/gists',{method:'POST',body:JSON.stringify({description:'wenshu:'+u,public:false,files:{[name]:{content:body}}})});
   if(!r.ok) throw new Error('创建同步仓库失败 '+r.status);
-  const j=await r.json(); GH.id=j.id;
+  const j=await r.json(); ghSetId(u,j.id);
   return {ok:true};
 }
 function cloudChip(txt,cls){
@@ -701,11 +708,17 @@ async function cloudPush(now2){
   if(CLOUD.pushing){ CLOUD.dirty=true; return }
   CLOUD.pushing=true; cloudChip('同步中…','busy');
   try{
+    /* 保险：本地被清空时绝不把空库推上去覆盖云端 */
+    if(!DB.items.length && (CLOUD.remoteItems||0)>0){
+      CLOUD.note='本地为空，已阻止覆盖';
+      cloudChip('本地为空，已阻止覆盖云端（点此重试）','err');
+      return;
+    }
     const texts=await cloudCollectTexts();
     const pack=await cloudEncrypt(CLOUD.key,{v:2,ts:now(),
       db:{items:DB.items,folders:DB.folders,author:DB.author,llm:DB.llm},texts});
     await cloudPut(CLOUD.user,pack);
-    CLOUD.last=now(); CLOUD.note='已同步'; cloudChip('云端已同步 '+dt(now()).slice(11),'ok');
+    CLOUD.last=now(); CLOUD.remoteItems=DB.items.length; CLOUD.note='已同步'; cloudChip('云端已同步 '+dt(now()).slice(11),'ok');
   }catch(e){
     CLOUD.note='同步失败：'+e.message; cloudChip('同步失败（点此重试）','err');
   }finally{
@@ -736,6 +749,11 @@ function mergeCloud(remote,local){
 }
 async function cloudApply(payload){
   let localDB=null; try{ localDB=JSON.parse(localStorage.getItem(dbKey())||'null') }catch(e){}
+  /* 覆盖前先把本机这份留个底，万一云端内容不正常还能找回 */
+  if(localDB && (localDB.items||[]).length){
+    try{ localStorage.setItem('wenshu.backup.'+(CLOUD.user||currentUser||''),JSON.stringify({ts:now(),db:localDB})) }catch(e){}
+  }
+  CLOUD.remoteItems=((payload.db&&payload.db.items)||[]).length;
   DB=mergeCloud(payload.db||{},localDB||{});
   DB.items=DB.items.map(normalizeItem);
   const texts=payload.texts||{};
@@ -752,17 +770,29 @@ async function cloudSignIn(u,p){
   const key=await cloudKey(p,u);
   if(pack===undefined){
     if(!localStorage.getItem(dbKey())) return {ok:false,msg:'连不上云端，且本机也没有这个账号的数据'};
+    const a0=readAccounts(), r0=a0.users.find(x=>x.u===u);
+    if(!r0 || await sha256(r0.salt+p)!==r0.hash) return {ok:false,msg:'账号或密码不对'};
     CLOUD.user=u; CLOUD.key=key;
     cloudChip('离线模式（云端不可达）','err');
     return {ok:true,offline:true};
   }
   if(!pack){
-    CLOUD.user=u; CLOUD.key=key;
-    await cloudPush(true);
+    /* 云端没有这个账号：只有本机已登记过、且密码对得上，才允许把它建到云端。
+       否则一律拒绝——杜绝"随便输个账号就进去" */
+    const a=readAccounts(), rec=a.users.find(x=>x.u===u);
+    if(!rec){
+      /* 仅本机自建服务（非 Gist 云同步）才允许首次登记，云端模式一律拒绝 */
+      if(CLOUD.mode==='gist') return {ok:false,msg:'账号或密码不对'};
+      CLOUD.user=u; CLOUD.key=key; CLOUD.remoteItems=0;
+      return {ok:true,created:true};
+    }
+    const h=await sha256(rec.salt+p);
+    if(h!==rec.hash) return {ok:false,msg:'账号或密码不对'};
+    CLOUD.user=u; CLOUD.key=key; CLOUD.remoteItems=0;
     return {ok:true,created:true};
   }
   let payload;
-  try{ payload=await cloudDecrypt(key,pack) }catch(e){ return {ok:false,msg:'这个账号云端已有数据，但密码不对'} }
+  try{ payload=await cloudDecrypt(key,pack) }catch(e){ return {ok:false,msg:'账号或密码不对'} }
   CLOUD.user=u; CLOUD.key=key;
   await cloudApply(payload);
   cloudChip('已从云端载入 '+DB.items.length+' 条','ok');
@@ -2450,12 +2480,8 @@ function readAccounts(){
 function writeAccounts(a){ try{ localStorage.setItem(ACC_KEY,JSON.stringify(a)) }catch(e){} }
 async function ensureAccounts(){
   const a=readAccounts();
-  if(!a.users.length||!a.users.some(u=>u.u==='wangquanbaye')){
-    const salt=uid();
-    a.users=a.users.filter(u=>u.u!=='wangquanbaye');
-    a.users.push({u:'wangquanbaye',salt,hash:await sha256(salt+'0000'),created:now(),role:'owner'});
-    writeAccounts(a);
-  }
+  a.users=a.users.filter(u=>ACCOUNTS_ALLOWED.indexOf(u.u)>=0);
+  writeAccounts(a);
 }
 function readSession(){
   try{ const r=localStorage.getItem(SES_KEY); return r? JSON.parse(r):null }catch(e){ return null }
@@ -2465,6 +2491,7 @@ async function doLogin(){
   const err=$('#lerr'); err.textContent='';
   if(!u){ err.textContent='请输入账号'; return }
   if(!p){ err.textContent='请输入密码'; return }
+  if(ACCOUNTS_ALLOWED.indexOf(u)<0){ err.textContent='账号或密码不对'; return }
   if(CLOUD.on&&CLOUD.mode==='gist'){
     const t=((($('#lt')&&$('#lt').value)||'').trim())||localStorage.getItem('wenshu.ghtok')||ghEmbed();
     if(!t){ err.textContent='同步口令缺失：这个页面需要重新部署一次'; return }
@@ -2966,23 +2993,34 @@ function gateCleanAutofill(){
     GH.tok=localStorage.getItem('wenshu.ghtok')||ghEmbed();
   }
   const ses=readSession();
-  if(ses && ses.remember && now()-ses.ts < 30*86400000){
+  if(ses && ses.remember && now()-ses.ts < 30*86400000 && ACCOUNTS_ALLOWED.indexOf(ses.u)>=0){
     currentUser=ses.u;
+    let okSession=true;
     if(CLOUD.on){
       const k=await restoreKey(ses.u);
-      if(k){
+      if(!k){ okSession=false }
+      else{
         CLOUD.user=ses.u; CLOUD.key=k;
         try{
           const pack=await cloudGet(ses.u);
-          if(pack){ await cloudApply(await cloudDecrypt(k,pack)); cloudChip('已从云端载入 '+DB.items.length+' 条','ok') }
+          if(pack){
+            try{
+              await cloudApply(await cloudDecrypt(k,pack));
+              CLOUD.remoteItems=DB.items.length;
+              cloudChip('已从云端载入 '+DB.items.length+' 条','ok');
+            }catch(e){
+              okSession=false;   /* 密码改过 / 密文对不上：清掉旧会话，回登录页重新输 */
+            }
+          }
         }catch(e){}
       }
     }
-    startApp(); scheduleCloud();
-  }else{
-    $('#gate').classList.remove('hidden');
-    wxEnter();
+    if(okSession){ startApp(); scheduleCloud(); return }
+    try{ localStorage.removeItem('wenshu.ckey.'+ses.u); localStorage.removeItem(SES_KEY) }catch(e){}
+    currentUser=null; CLOUD.user=null; CLOUD.key=null;
   }
+  $('#gate').classList.remove('hidden');
+  wxEnter();
 })();
 
 window.addEventListener('keydown',e=>{
